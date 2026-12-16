@@ -1,0 +1,157 @@
+# rag-chatbot: the API, and its three models in llama.cpp on the GPU: BAAI/bge-small-en-v1.5 (embeddings),
+# BAAI/bge-reranker-v2-m3 (reranking + relevance gate) and Qwen2.5-3B-Instruct (answers). llama.cpp's Vulkan build
+# is vendor-neutral (no CUDA libraries in the image); the GPU settings below are NVIDIA's: the Container Toolkit
+# passes the card and its driver in. For AMD/Intel see the README. Settings: .env (copy .env.example).
+name: rag-chatbot
+
+x-llama-env: &llama-env
+  # Vulkan needs the driver's graphics libraries as well as compute.
+  NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+  # The driver compiles llama.cpp's GPU shaders on first use (tens of seconds); keep them across restarts. Each
+  # server gets its own cache volume: all three run the same binary, and one that finds a shared cache locked by
+  # another runs without it (and compiles everything again).
+  __GL_SHADER_DISK_CACHE_PATH: /shader-cache
+  __GL_SHADER_DISK_CACHE_SIZE: "1073741824"
+  __GL_SHADER_DISK_CACHE_SKIP_CLEANUP: "1"
+
+x-llama: &llama
+  image: ghcr.io/ggml-org/llama.cpp:server-vulkan-b13235
+  restart: unless-stopped
+  depends_on:
+    models:
+      condition: service_completed_successfully
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+
+services:
+  # The API: ingest, hybrid retrieval, relevance gate, grounded prompt, streamed answers. The only published port.
+  rag:
+    build: .
+    image: rag-chatbot
+    container_name: rag-chatbot
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      LLM_URL: http://llm:8080
+      EMBED_URL: http://embed:8080
+      RERANK_URL: http://rerank:8080
+    ports:
+      # Every /v1 call needs API_KEY. RAG_BIND=127.0.0.1 keeps it off the network (but then other containers on
+      # this host can't reach it through host.docker.internal either).
+      - "${RAG_BIND:-0.0.0.0}:${RAG_PORT:-8095}:8000"
+    volumes:
+      - rag-data:/data # the index (SQLite)
+      - ./knowledge:/app/knowledge:ro # your documents; re-indexed when they change
+    depends_on:
+      - llm
+      - embed
+      - rerank
+
+  # Qwen2.5-3B-Instruct (4-bit GGUF), every layer on the GPU (~2.2 GB of VRAM). Not published.
+  llm:
+    <<: *llama
+    container_name: rag-chatbot-llm
+    environment: *llama-env
+    volumes:
+      - llm-models:/models:ro
+      - shader-cache-llm:/shader-cache
+    # Flags and values as separate words: llama-server turns "_" into "-" in a whole "--flag=value".
+    command:
+      [
+        --model, "/models/${LLM_MODEL_FILE:-qwen2.5-3b-instruct-q4_k_m.gguf}",
+        --n-gpu-layers, "99",
+        --ctx-size, "4096",
+        --parallel, "1", # one answer at a time; the rag service queues the rest
+        --host, 0.0.0.0,
+        --port, "8080",
+      ]
+
+  # BAAI/bge-small-en-v1.5 (f16 GGUF, 67 MB) for embeddings, on the GPU. Not published.
+  embed:
+    <<: *llama
+    container_name: rag-chatbot-embed
+    environment: *llama-env
+    volumes:
+      - llm-models:/models:ro
+      - shader-cache-embed:/shader-cache
+    command:
+      [
+        --model, "/models/${EMBED_MODEL_FILE:-bge-small-en-v1.5-f16.gguf}",
+        --embedding,
+        --pooling, cls, # bge uses the [CLS] token's vector
+        --n-gpu-layers, "99",
+        --ctx-size, "2048",
+        --parallel, "4", # 512 tokens per sequence: bge-small's own limit
+        --batch-size, "2048",
+        --ubatch-size, "512",
+        --host, 0.0.0.0,
+        --port, "8080",
+      ]
+
+  # BAAI/bge-reranker-v2-m3 (f16 GGUF, 1.2 GB) scores each candidate passage against the question, on the GPU.
+  # Not published. Its scores match BAAI's published reference values (model card) to within f16 rounding
+  rerank:
+    <<: *llama
+    container_name: rag-chatbot-rerank
+    environment: *llama-env
+    volumes:
+      - llm-models:/models:ro
+      - shader-cache-rerank:/shader-cache
+    command:
+      [
+        --model, "/models/${RERANK_MODEL_FILE:-bge-reranker-v2-m3-F16.gguf}",
+        --reranking, # /v1/rerank: one relevance score per (question, passage) pair
+        --n-gpu-layers, "99",
+        --ctx-size, "8192",
+        --parallel, "4", # 2,048 tokens per pair: a question plus a ≤1,200-character passage fits easily
+        --batch-size, "2048",
+        --ubatch-size, "2048", # a pair must fit in one micro-batch (the model reads it all at once)
+        --host, 0.0.0.0,
+        --port, "8080",
+      ]
+
+  # Downloads the three GGUF files into the llm-models volume once, checking their SHA-256.
+  models:
+    image: curlimages/curl:8.17.0
+    user: "0"
+    volumes:
+      - llm-models:/models
+    environment:
+      LLM_FILE: ${LLM_MODEL_FILE:-qwen2.5-3b-instruct-q4_k_m.gguf}
+      LLM_URL: ${LLM_MODEL_URL:-https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf}
+      LLM_SHA256: ${LLM_MODEL_SHA256:-626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d}
+      EMBED_FILE: ${EMBED_MODEL_FILE:-bge-small-en-v1.5-f16.gguf}
+      EMBED_URL: ${EMBED_MODEL_URL:-https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-f16.gguf}
+      EMBED_SHA256: ${EMBED_MODEL_SHA256:-f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999}
+      RERANK_FILE: ${RERANK_MODEL_FILE:-bge-reranker-v2-m3-F16.gguf}
+      RERANK_URL: ${RERANK_MODEL_URL:-https://huggingface.co/sinjab/bge-reranker-v2-m3-F16-GGUF/resolve/main/bge-reranker-v2-m3-F16.gguf}
+      RERANK_SHA256: ${RERANK_MODEL_SHA256:-3c2de408d2c0a85a9472dc09f9d5a22c9b73743c6343952c15053299c777c298}
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        cd /models
+        fetch() {
+          if [ -s "$$1" ]; then echo "model present: $$1"; return; fi
+          curl -fL --retry 3 -o "$$1.part" "$$2"
+          echo "$$3  $$1.part" | sha256sum -c -
+          mv "$$1.part" "$$1"
+        }
+        fetch "$$LLM_FILE" "$$LLM_URL" "$$LLM_SHA256"
+        fetch "$$EMBED_FILE" "$$EMBED_URL" "$$EMBED_SHA256"
+        fetch "$$RERANK_FILE" "$$RERANK_URL" "$$RERANK_SHA256"
+
+volumes:
+  rag-data:
+  llm-models:
+  shader-cache-llm:
+  shader-cache-embed:
+  shader-cache-rerank:
