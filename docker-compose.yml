@@ -35,6 +35,13 @@ services:
     image: rag-chatbot
     container_name: rag-chatbot
     restart: unless-stopped
+    # Its log holds the text of visitors' questions (the "answer" lines): keep it small and short-lived, as the
+    # portfolio's privacy notice says. Docker deletes the oldest file once all are full.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - path: .env
         required: true
